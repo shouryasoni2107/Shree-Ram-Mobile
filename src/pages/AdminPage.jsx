@@ -21,19 +21,24 @@ import {
   Eye,
   EyeOff,
 } from 'lucide-react';
-import { api, setAdminToken } from '../lib/api';
+import { acceptInvite, getUser, handleAuthCallback, login, logout, requestPasswordRecovery, updateUser } from '@netlify/identity';
+import { api } from '../lib/api';
 
 const REPAIR_STATUSES = ['Pending', 'Diagnosing', 'Repairing', 'Ready', 'Delivered', 'Cancelled'];
 const CSC_STATUSES = ['Received', 'Processing', 'Ready for Pickup', 'Completed', 'Rejected'];
 const INQUIRY_STATUSES = ['New', 'Contacted', 'Closed'];
+let initialAuthCallback;
 
 export default function AdminPage({ onSettingsChanged }) {
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [passwordConfirmation, setPasswordConfirmation] = useState('');
+  const [passwordSetup, setPasswordSetup] = useState(null);
   const [showLoginPwd, setShowLoginPwd] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
   const [tab, setTab] = useState('dashboard');
@@ -90,37 +95,90 @@ export default function AdminPage({ onSettingsChanged }) {
   }, []);
 
   useEffect(() => {
-    api
-      .adminMe()
-      .then((res) => {
-        setUser(res.user);
-        loadAllAdminData();
-      })
-      .catch(() => setUser(null))
-      .finally(() => setCheckingAuth(false));
+    let active = true;
+    async function restoreSession() {
+      try {
+        initialAuthCallback ??= handleAuthCallback();
+        const callback = await initialAuthCallback;
+        if (!active) return;
+        if (callback?.type === 'invite' || callback?.type === 'recovery') {
+          setPasswordSetup(callback);
+          window.history.replaceState(null, '', '/admin');
+          return;
+        }
+        if (!(await getUser()) || !active) return;
+        const response = await api.adminMe();
+        if (active) {
+          setUser(response.user);
+          loadAllAdminData();
+        }
+      } catch (error) {
+        if (active && error.status !== 401) setAuthError(error.message);
+      } finally {
+        if (active) setCheckingAuth(false);
+      }
+    }
+    restoreSession();
+    return () => { active = false; };
   }, [loadAllAdminData]);
 
   const handleLogin = async (e) => {
     e.preventDefault();
     setAuthError('');
+    setAuthNotice('');
+    if (passwordSetup && password !== passwordConfirmation) {
+      setAuthError('The passwords do not match.');
+      return;
+    }
     setLoggingIn(true);
     try {
-      const res = await api.adminLogin({ username, password });
-      setAdminToken(res.token);
-      setUser(res.user);
-      setPassword('');
+      if (passwordSetup) {
+        if (passwordSetup.type === 'invite') await acceptInvite(passwordSetup.token, password);
+        else await updateUser({ password });
+        setPasswordSetup(null);
+        initialAuthCallback = Promise.resolve(null);
+        setPasswordConfirmation('');
+        setAuthNotice('Password saved. You can now sign in with it.');
+        await logout();
+        return;
+      }
+      await login(email.trim(), password);
+      const response = await api.adminMe();
+      setUser(response.user);
       await loadAllAdminData();
-    } catch (err) {
-      setAuthError(err.message);
+    } catch (error) {
+      setAuthError(error.message);
+    } finally {
+      setPassword('');
+      setLoggingIn(false);
+    }
+  };
+
+  const handleRecovery = async () => {
+    setAuthError('');
+    setAuthNotice('');
+    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setAuthError('Enter your admin email address first.');
+      return;
+    }
+    setLoggingIn(true);
+    try {
+      await requestPasswordRecovery(email.trim());
+      setAuthNotice('If that account exists, check your inbox for a password reset link.');
+    } catch (error) {
+      setAuthError(error.message);
     } finally {
       setLoggingIn(false);
     }
   };
 
   const handleLogout = async () => {
-    await api.adminLogout().catch(() => {});
-    setAdminToken('');
-    setUser(null);
+    try {
+      await logout();
+      setUser(null);
+    } catch (error) {
+      showToast(error.message);
+    }
   };
 
   if (checkingAuth) {
@@ -139,7 +197,7 @@ export default function AdminPage({ onSettingsChanged }) {
             <div className="w-12 h-12 rounded-xl bg-orange-500 text-slate-950 flex items-center justify-center mx-auto">
               <ShieldCheck className="w-6 h-6" />
             </div>
-            <h1 className="text-xl font-extrabold">Admin Panel Login</h1>
+            <h1 className="text-xl font-extrabold">{passwordSetup ? 'Set Admin Password' : 'Admin Panel Login'}</h1>
             <p className="text-xs text-slate-300">
               Shree Ram Mobile Shop • Proprietor Portal (Anshu Gupta)
             </p>
@@ -150,24 +208,29 @@ export default function AdminPage({ onSettingsChanged }) {
                 {authError}
               </div>
             )}
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Username</label>
+            {authNotice && <p role="status" className="text-sm text-emerald-700">{authNotice}</p>}
+            {!passwordSetup && <div>
+              <label htmlFor="admin-email" className="block text-xs font-semibold text-slate-700 mb-1">Admin Email</label>
               <input
+                id="admin-email"
                 required
+                type="email"
                 autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter admin username"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Enter invited email address"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
               />
-            </div>
+            </div>}
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Password</label>
+              <label htmlFor="admin-password" className="block text-xs font-semibold text-slate-700 mb-1">{passwordSetup ? 'New Password' : 'Password'}</label>
               <div className="relative">
                 <input
+                  id="admin-password"
                   required
                   type={showLoginPwd ? 'text' : 'password'}
-                  autoComplete="current-password"
+                  autoComplete={passwordSetup ? 'new-password' : 'current-password'}
+                  minLength={passwordSetup ? 6 : undefined}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter admin password"
@@ -183,13 +246,29 @@ export default function AdminPage({ onSettingsChanged }) {
                 </button>
               </div>
             </div>
+            {passwordSetup && <div>
+              <label htmlFor="admin-password-confirm" className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
+              <input
+                id="admin-password-confirm"
+                required
+                type={showLoginPwd ? 'text' : 'password'}
+                autoComplete="new-password"
+                minLength={6}
+                value={passwordConfirmation}
+                onChange={(event) => setPasswordConfirmation(event.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>}
             <button
               type="submit"
               disabled={loggingIn}
               className="w-full py-3 rounded-xl bg-slate-900 hover:bg-orange-600 text-white font-bold text-sm transition cursor-pointer disabled:opacity-60"
             >
-              {loggingIn ? 'Signing In...' : 'Sign In to Admin Panel'}
+              {loggingIn ? 'Please wait...' : passwordSetup ? 'Save Password' : 'Sign In to Admin Panel'}
             </button>
+            {!passwordSetup && <button type="button" disabled={loggingIn} onClick={handleRecovery} className="text-sm font-semibold text-indigo-800 hover:underline">
+              Forgot password?
+            </button>}
           </form>
         </div>
       </div>
@@ -326,19 +405,11 @@ export default function AdminPage({ onSettingsChanged }) {
     }
     setUpdatingPwd(true);
     try {
-      const res = await api.adminChangePassword({
-        currentPassword: pwdForm.currentPassword,
-        newPassword: pwdForm.newPassword,
-      });
-      if (res.token) {
-        setAdminToken(res.token);
-      }
-      if (res.user) {
-        setUser(res.user);
-      }
+      await login(user.email, pwdForm.currentPassword);
+      await updateUser({ password: pwdForm.newPassword });
       setPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
-      setPwdStatus({ type: 'success', text: res.message || 'Password updated successfully!' });
-      showToast(res.message || 'Password updated successfully!');
+      setPwdStatus({ type: 'success', text: 'Password updated successfully.' });
+      showToast('Password updated successfully.');
     } catch (err) {
       setPwdStatus({ type: 'error', text: err.message });
       showToast(err.message);
@@ -1000,7 +1071,7 @@ export default function AdminPage({ onSettingsChanged }) {
               <label className="block text-xs font-semibold text-slate-700 mb-1">Current Password</label>
               <input
                 type={showChangePwd ? 'text' : 'password'}
-                autoComplete="off"
+                autoComplete="current-password"
                 required
                 value={pwdForm.currentPassword}
                 onChange={(e) => setPwdForm({ ...pwdForm, currentPassword: e.target.value })}

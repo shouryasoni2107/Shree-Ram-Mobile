@@ -8,16 +8,17 @@ Full-stack website and Admin Panel for **Shree Ram Mobile Shop (श्री र
 - **Grahak Seva Kendra (CSC) & Print Studio**: Online application requests (`SRM-Cxxx`) for Aadhaar, PAN, Voter ID, Ayushman Bharat, Caste/Domicile/Income/Birth/Death certificates, Driving Licence, urgent passport photos, Xerox, lamination, and exam/scholarship forms.
 - **Banking, Money Transfer & Airtel 5G MNP Kendra**: AEPS biometric cash withdrawal, Micro ATM, DMT, utility bill payments, Airtel 5G Plus MNP, SIM activation, and mobile/DTH recharges.
 - **Live Status Tracker**: Track repair tickets or CSC applications by ticket/reference code or phone number.
-- **Admin Panel (`/#admin`)**: Protected owner dashboard (`scrypt` + HMAC auth) with full CRUD for inventory, repair tickets, CSC applications, customer inquiries/MNP leads, service catalog, and live store settings.
+- **Admin Panel (`/admin`)**: Protected owner dashboard with Netlify Identity sign-in, password recovery, and management for inventory, repair tickets, CSC applications, inquiries, services, and store settings.
 
 ## Tech Stack
 - **Frontend**: React 19, Vite, Tailwind CSS v4, Lucide Icons
-- **Backend**: Node.js, Express 5, SQLite (`node:sqlite`)
+- **Backend**: Express 5 on Netlify Server, with Netlify Database (Postgres) and Drizzle ORM
 
 ## Getting Started
 ```bash
 npm install
-npm run build
-npm start
+npm run dev
 ```
-Then open `http://localhost:3000` (Admin Panel at `http://localhost:3000/#admin`).
+Run locally with Node.js 24 and the Netlify CLI. Test hosted Identity sign-in on a deployed site, not on the local development server.
+
+To provision the first administrator, invite the account from the site's Identity section in Netlify. After the recipient accepts the invitation and sets a password, assign the `admin` role to that Identity account. The previous local SQLite password does not transfer.

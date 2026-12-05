@@ -1,87 +1,39 @@
-import crypto from 'node:crypto';
-import { db } from './db.js';
+import { verifyRequestOrigin } from '@netlify/identity';
 
-const TOKEN_SECRET = process.env.ADMIN_SECRET || 'shree-ram-mobile-shop-palamu-secret-2026';
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const identityEndpoint = 'https://shreerammobileshop.netlify.app/.netlify/identity/user';
 
-export function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${hash}`;
-}
+export async function requireAdmin(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  const token = req.headers.cookie?.match(/(?:^|;\s*)nf_jwt=([\w.-]+)/)?.[1];
+  if (!token) return res.status(401).json({ error: 'Sign in to continue.' });
 
-export function verifyPassword(password, storedHash) {
-  const [salt, originalHash] = storedHash.split(':');
-  if (!salt || !originalHash) return false;
-  const hashBuffer = crypto.scryptSync(password, salt, 64);
-  const originalBuffer = Buffer.from(originalHash, 'hex');
-  if (hashBuffer.length !== originalBuffer.length) return false;
-  return crypto.timingSafeEqual(hashBuffer, originalBuffer);
-}
-
-export function createAuthToken(user) {
-  const payload = {
-    id: user.id,
-    username: user.username,
-    display_name: user.display_name,
-    exp: Date.now() + SESSION_TTL_MS,
-  };
-  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${sig}`;
-}
-
-export function verifyAuthToken(token) {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encoded, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return null;
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const origin = req.get('Origin');
+    try {
+      if (!origin) throw new Error('Origin required.');
+      verifyRequestOrigin(new Request(`https://${req.get('Host')}${req.originalUrl}`, { method: req.method, headers: { origin } }));
+    } catch {
+      return res.status(403).json({ error: 'This request did not come from the admin panel.' });
+    }
   }
+
   try {
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-    if (!payload.exp || Date.now() > payload.exp) return null;
-    const user = db
-      .prepare('SELECT id, username, display_name FROM admin_users WHERE id = ?')
-      .get(payload.id);
-    return user || null;
+    const response = await fetch(identityEndpoint, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 401 || response.status === 403) {
+      return res.status(401).json({ error: 'Your session expired. Sign in again.' });
+    }
+    if (!response.ok) throw new Error('Identity unavailable.');
+    const user = await response.json();
+    if (!user.confirmed_at || !Array.isArray(user.app_metadata?.roles) || !user.app_metadata.roles.includes('admin')) {
+      return res.status(403).json({ error: 'This account does not have admin access.' });
+    }
+    req.adminUser = { id: user.id, email: user.email, display_name: user.user_metadata?.full_name || user.email };
+    return next();
   } catch {
-    return null;
+    return res.status(503).json({ error: 'Sign-in is temporarily unavailable. Try again shortly.' });
   }
-}
-
-export function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const cookieToken = parseCookies(req.headers.cookie || '').srm_admin_token;
-  const token = bearerToken || cookieToken;
-  const user = verifyAuthToken(token);
-  if (!user) {
-    return res.status(401).json({ error: 'Unauthorized. Please log in as admin.' });
-  }
-  req.adminUser = user;
-  next();
-}
-
-export function parseCookies(cookieHeader) {
-  const cookies = {};
-  if (!cookieHeader) return cookies;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    cookies[key] = decodeURIComponent(val);
-  }
-  return cookies;
 }
