@@ -13,7 +13,9 @@ import AdminPage from './pages/AdminPage';
 export default function App() {
   const [page, setPage] = useState(() => {
     const hash = window.location.hash.replace('#', '');
-    return ['home', 'catalog', 'services', 'track', 'admin'].includes(hash) ? hash : 'home';
+    if (['home', 'catalog', 'services', 'track', 'admin'].includes(hash)) return hash;
+    if (/^\/admin\/?$/.test(window.location.pathname) || /(?:^|&)(?:invite_token|recovery_token)=/.test(hash)) return 'admin';
+    return 'home';
   });
   const [settings, setSettings] = useState({});
   const [featuredProducts, setFeaturedProducts] = useState([]);

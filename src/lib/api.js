@@ -1,27 +1,8 @@
-const ADMIN_TOKEN_KEY = 'srm_admin_token';
-
-export function getAdminToken() {
-  return localStorage.getItem(ADMIN_TOKEN_KEY) || '';
-}
-
-export function setAdminToken(token) {
-  if (token) {
-    localStorage.setItem(ADMIN_TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(ADMIN_TOKEN_KEY);
-  }
-}
-
 async function request(url, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
     ...(options.headers || {}),
   };
-
-  const token = getAdminToken();
-  if (token && url.startsWith('/api/admin')) {
-    headers.Authorization = `Bearer ${token}`;
-  }
 
   const res = await fetch(url, {
     credentials: 'include',
@@ -29,10 +10,11 @@ async function request(url, options = {}) {
     headers,
   });
 
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw Object.assign(new Error(data?.error || `The shop service could not respond (${res.status}).`), { status: res.status });
   }
+  if (!data) throw new Error('The shop service returned an unexpected response. Try again shortly.');
   return data;
 }
 
@@ -62,13 +44,11 @@ export const api = {
   trackStatus: (q) => request(`/api/public/track?q=${encodeURIComponent(q)}`),
 
   // Admin Auth
-  adminLogin: (payload) =>
-    request('/api/admin/login', { method: 'POST', body: JSON.stringify(payload) }),
-  adminLogout: () =>
-    request('/api/admin/logout', { method: 'POST' }),
+  adminLoginWithUsername: (username, password) =>
+    request('/api/admin/login/username', { method: 'POST', body: JSON.stringify({ username, password }) }),
   adminMe: () => request('/api/admin/me'),
-  adminChangePassword: (payload) =>
-    request('/api/admin/change-password', { method: 'POST', body: JSON.stringify(payload) }),
+  adminSetUsername: (username) =>
+    request('/api/admin/username', { method: 'PUT', body: JSON.stringify({ username }) }),
   adminDashboard: () => request('/api/admin/dashboard'),
 
   // Admin Products

@@ -4,12 +4,14 @@
   "description": "Shree Ram Mobile Shop - Mobile Store, Chip-Level Repairing Lab, Grahak Seva Kendra & Banking/Airtel MNP Center",
   "type": "module",
   "scripts": {
-    "dev:server": "node --watch server/index.js",
-    "dev:client": "vite",
-    "build": "vite build",
-    "start": "node server/index.js"
+    "dev": "netlify dev --port 8889",
+    "build": "vite build"
   },
   "dependencies": {
+    "@netlify/database": "^2.0.4",
+    "@netlify/identity": "^2.0.1",
+    "@netlify/server": "^0.1.6",
+    "drizzle-orm": "^1.0.0-beta.22",
     "express": "^5.1.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
@@ -18,6 +20,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.6",
     "@vitejs/plugin-react": "^4.4.1",
+    "drizzle-kit": "^1.0.0-beta.22",
     "tailwindcss": "^4.1.6",
     "vite": "^6.3.5"
   }

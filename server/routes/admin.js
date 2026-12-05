@@ -1,120 +1,97 @@
 import { Router } from 'express';
 import { db } from '../db.js';
-import {
-  createAuthToken,
-  hashPassword,
-  requireAdmin,
-  verifyPassword,
-} from '../auth.js';
+import { isAdminRequestOrigin, requireAdmin, signInWithUsername } from '../auth.js';
 
 const router = Router();
+const usernameFormat = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+const normalizeUsername = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
 
-router.post('/login', (req, res) => {
-  const { username, password } = req.body || {};
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required.' });
+router.post('/login/username', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!isAdminRequestOrigin(req)) {
+    return res.status(403).json({ error: 'This request did not come from the admin panel.' });
   }
-  const user = db
-    .prepare('SELECT * FROM admin_users WHERE username = ?')
-    .get(String(username).trim());
-
-  if (!user || !verifyPassword(String(password), user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid username or password.' });
+  const username = normalizeUsername(req.body?.username);
+  const password = req.body?.password;
+  if (!usernameFormat.test(username) || typeof password !== 'string' || !password || password.length > 4096) {
+    return res.status(401).json({ error: 'Incorrect username or password.' });
   }
 
-  const token = createAuthToken(user);
-  res.cookie('srm_admin_token', token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    maxAge: 1000 * 60 * 60 * 24 * 7,
-    path: '/',
-  });
-
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      username: user.username,
-      display_name: user.display_name,
-    },
-  });
+  const account = await db.prepare('SELECT identity_id, email FROM admin_usernames WHERE username = ?').get(username);
+  try {
+    if (account) {
+      const result = await signInWithUsername(account, password, res);
+      if (result) return result;
+    }
+    return res.status(401).json({ error: 'Incorrect username or password.' });
+  } catch {
+    return res.status(503).json({ error: 'Sign-in is temporarily unavailable. Try again shortly.' });
+  }
 });
 
-router.post('/logout', (req, res) => {
-  res.clearCookie('srm_admin_token', { path: '/' });
-  res.json({ ok: true });
-});
-
-// All routes below require admin authentication
 router.use(requireAdmin);
 
-router.get('/me', (req, res) => {
-  res.json({ user: req.adminUser });
+router.get('/me', async (req, res) => {
+  const { id, email } = req.adminUser;
+  const account = await db.prepare('SELECT username, email FROM admin_usernames WHERE identity_id = ?').get(id);
+  if (account && account.email !== email) {
+    await db.prepare('UPDATE admin_usernames SET email = ? WHERE identity_id = ?').run(email, id);
+  }
+  res.json({ user: { ...req.adminUser, username: account?.username ?? '' } });
 });
 
-router.post('/change-password', (req, res) => {
-  const { currentPassword, newPassword } = req.body || {};
-  if (!currentPassword || !newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+router.put('/username', async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  if (!usernameFormat.test(username)) {
+    return res.status(400).json({ error: 'Use 3–32 letters, numbers, dots, underscores, or hyphens. Start with a letter or number.' });
   }
-  const user = db.prepare('SELECT * FROM admin_users WHERE id = ?').get(req.adminUser.id);
-  if (!user || !verifyPassword(String(currentPassword), user.password_hash)) {
-    return res.status(400).json({ error: 'Current password is incorrect.' });
+  const { id, email } = req.adminUser;
+  try {
+    await db.prepare(`
+      INSERT INTO admin_usernames (identity_id, email, username) VALUES (?, ?, ?)
+      ON CONFLICT (identity_id) DO UPDATE SET email = excluded.email, username = excluded.username
+    `).run(id, email, username);
+  } catch (error) {
+    if ((error.cause?.code ?? error.code) === '23505') {
+      return res.status(409).json({ error: 'That username is already taken.' });
+    }
+    throw error;
   }
-  db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').run(
-    hashPassword(String(newPassword)),
-    user.id
-  );
-  const token = createAuthToken(user);
-  res.cookie('srm_admin_token', token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    maxAge: 1000 * 60 * 60 * 24 * 7,
-    path: '/',
-  });
-  res.json({
-    message: 'Admin password updated successfully.',
-    token,
-    user: {
-      id: user.id,
-      username: user.username,
-      display_name: user.display_name,
-    },
-  });
+  res.json({ username });
 });
 
-router.get('/dashboard', (req, res) => {
+router.get('/dashboard', async (req, res) => {
   const stats = {
-    totalProducts: db.prepare('SELECT COUNT(*) AS c FROM products').get().c,
-    smartphones: db.prepare("SELECT COUNT(*) AS c FROM products WHERE category = 'smartphone'").get().c,
-    keypadPhones: db.prepare("SELECT COUNT(*) AS c FROM products WHERE category = 'keypad'").get().c,
-    accessories: db.prepare("SELECT COUNT(*) AS c FROM products WHERE category = 'accessory'").get().c,
-    lowStockProducts: db.prepare("SELECT COUNT(*) AS c FROM products WHERE stock_status IN ('Low Stock', 'Out of Stock') OR stock_qty <= 3").get().c,
-    activeRepairs: db.prepare("SELECT COUNT(*) AS c FROM repair_bookings WHERE status IN ('Pending', 'Diagnosing', 'Repairing')").get().c,
-    readyRepairs: db.prepare("SELECT COUNT(*) AS c FROM repair_bookings WHERE status = 'Ready'").get().c,
-    totalRepairs: db.prepare('SELECT COUNT(*) AS c FROM repair_bookings').get().c,
-    pendingCsc: db.prepare("SELECT COUNT(*) AS c FROM csc_requests WHERE status IN ('Received', 'Processing')").get().c,
-    readyCsc: db.prepare("SELECT COUNT(*) AS c FROM csc_requests WHERE status = 'Ready for Pickup'").get().c,
-    totalCsc: db.prepare('SELECT COUNT(*) AS c FROM csc_requests').get().c,
-    newInquiries: db.prepare("SELECT COUNT(*) AS c FROM inquiries WHERE status = 'New'").get().c,
-    totalInquiries: db.prepare('SELECT COUNT(*) AS c FROM inquiries').get().c,
-    activeServices: db.prepare('SELECT COUNT(*) AS c FROM services WHERE is_active = 1').get().c,
+    totalProducts: (await db.prepare('SELECT COUNT(*)::int AS c FROM products').get()).c,
+    smartphones: (await db.prepare("SELECT COUNT(*)::int AS c FROM products WHERE category = 'smartphone'").get()).c,
+    keypadPhones: (await db.prepare("SELECT COUNT(*)::int AS c FROM products WHERE category = 'keypad'").get()).c,
+    accessories: (await db.prepare("SELECT COUNT(*)::int AS c FROM products WHERE category = 'accessory'").get()).c,
+    lowStockProducts: (await db.prepare("SELECT COUNT(*)::int AS c FROM products WHERE stock_status IN ('Low Stock', 'Out of Stock') OR stock_qty <= 3").get()).c,
+    activeRepairs: (await db.prepare("SELECT COUNT(*)::int AS c FROM repair_bookings WHERE status IN ('Pending', 'Diagnosing', 'Repairing')").get()).c,
+    readyRepairs: (await db.prepare("SELECT COUNT(*)::int AS c FROM repair_bookings WHERE status = 'Ready'").get()).c,
+    totalRepairs: (await db.prepare('SELECT COUNT(*)::int AS c FROM repair_bookings').get()).c,
+    pendingCsc: (await db.prepare("SELECT COUNT(*)::int AS c FROM csc_requests WHERE status IN ('Received', 'Processing')").get()).c,
+    readyCsc: (await db.prepare("SELECT COUNT(*)::int AS c FROM csc_requests WHERE status = 'Ready for Pickup'").get()).c,
+    totalCsc: (await db.prepare('SELECT COUNT(*)::int AS c FROM csc_requests').get()).c,
+    newInquiries: (await db.prepare("SELECT COUNT(*)::int AS c FROM inquiries WHERE status = 'New'").get()).c,
+    totalInquiries: (await db.prepare('SELECT COUNT(*)::int AS c FROM inquiries').get()).c,
+    activeServices: (await db.prepare('SELECT COUNT(*)::int AS c FROM services WHERE is_active = 1').get()).c,
   };
 
-  const recentRepairs = db.prepare('SELECT * FROM repair_bookings ORDER BY id DESC LIMIT 5').all();
-  const recentCsc = db.prepare('SELECT * FROM csc_requests ORDER BY id DESC LIMIT 5').all();
-  const recentInquiries = db.prepare('SELECT * FROM inquiries ORDER BY id DESC LIMIT 5').all();
+  const recentRepairs = await db.prepare('SELECT * FROM repair_bookings ORDER BY id DESC LIMIT 5').all();
+  const recentCsc = await db.prepare('SELECT * FROM csc_requests ORDER BY id DESC LIMIT 5').all();
+  const recentInquiries = await db.prepare('SELECT * FROM inquiries ORDER BY id DESC LIMIT 5').all();
 
   res.json({ stats, recentRepairs, recentCsc, recentInquiries });
 });
 
 // --- PRODUCTS CRUD ---
-router.get('/products', (req, res) => {
-  const items = db.prepare('SELECT * FROM products ORDER BY id DESC').all();
+router.get('/products', async (req, res) => {
+  const items = await db.prepare('SELECT * FROM products ORDER BY id DESC').all();
   res.json({ items });
 });
 
-router.post('/products', (req, res) => {
+router.post('/products', async (req, res) => {
   const { name, brand, category, subcategory, price, mrp, stock_status, stock_qty, specs, badge, featured } = req.body || {};
   if (!name?.trim() || !brand?.trim() || !category?.trim() || !subcategory?.trim()) {
     return res.status(400).json({ error: 'Name, brand, category, and subcategory are required.' });
@@ -123,12 +100,13 @@ router.post('/products', (req, res) => {
   const numMrp = Number(mrp) || numPrice;
   const numQty = Number.isFinite(Number(stock_qty)) ? Number(stock_qty) : 10;
 
-  const result = db
+  const item = await db
     .prepare(`
       INSERT INTO products (name, brand, category, subcategory, price, mrp, stock_status, stock_qty, specs, badge, featured)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *
     `)
-    .run(
+    .get(
       name.trim(),
       brand.trim(),
       category.trim(),
@@ -141,17 +119,16 @@ router.post('/products', (req, res) => {
       (badge || '').trim(),
       featured ? 1 : 0
     );
-  const item = db.prepare('SELECT * FROM products WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json({ item });
 });
 
-router.put('/products/:id', (req, res) => {
+router.put('/products/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+  const existing = await db.prepare('SELECT * FROM products WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Product not found.' });
 
   const b = req.body || {};
-  db.prepare(`
+  await db.prepare(`
     UPDATE products
     SET name = ?, brand = ?, category = ?, subcategory = ?, price = ?, mrp = ?,
         stock_status = ?, stock_qty = ?, specs = ?, badge = ?, featured = ?
@@ -170,41 +147,42 @@ router.put('/products/:id', (req, res) => {
     b.featured !== undefined ? (b.featured ? 1 : 0) : existing.featured,
     id
   );
-  const item = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+  const item = await db.prepare('SELECT * FROM products WHERE id = ?').get(id);
   res.json({ item });
 });
 
-router.delete('/products/:id', (req, res) => {
+router.delete('/products/:id', async (req, res) => {
   const id = Number(req.params.id);
-  db.prepare('DELETE FROM products WHERE id = ?').run(id);
+  await db.prepare('DELETE FROM products WHERE id = ?').run(id);
   res.json({ ok: true });
 });
 
 // --- REPAIR BOOKINGS CRUD ---
-router.get('/repairs', (req, res) => {
-  const items = db.prepare('SELECT * FROM repair_bookings ORDER BY id DESC').all();
+router.get('/repairs', async (req, res) => {
+  const items = await db.prepare('SELECT * FROM repair_bookings ORDER BY id DESC').all();
   res.json({ items });
 });
 
-router.post('/repairs', (req, res) => {
+router.post('/repairs', async (req, res) => {
   const { customer_name, phone, device_brand, device_model, issue_type, issue_description, estimated_cost, status, admin_notes } = req.body || {};
   if (!customer_name?.trim() || !phone?.trim() || !device_brand?.trim() || !device_model?.trim() || !issue_type?.trim()) {
     return res.status(400).json({ error: 'Missing required repair booking fields.' });
   }
-  const cnt = db.prepare('SELECT COUNT(*) AS c FROM repair_bookings').get().c;
+  const cnt = (await db.prepare('SELECT COUNT(*)::int AS c FROM repair_bookings').get()).c;
   let num = 101 + cnt;
   let ticket_code = `SRM-R${num}`;
-  while (db.prepare('SELECT 1 FROM repair_bookings WHERE ticket_code = ?').get(ticket_code)) {
+  while (await db.prepare('SELECT 1 FROM repair_bookings WHERE ticket_code = ?').get(ticket_code)) {
     num += 1;
     ticket_code = `SRM-R${num}`;
   }
 
-  const result = db
+  const item = await db
     .prepare(`
       INSERT INTO repair_bookings (ticket_code, customer_name, phone, device_brand, device_model, issue_type, issue_description, estimated_cost, status, admin_notes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *
     `)
-    .run(
+    .get(
       ticket_code,
       customer_name.trim(),
       phone.trim(),
@@ -216,20 +194,19 @@ router.post('/repairs', (req, res) => {
       status || 'Pending',
       (admin_notes || '').trim()
     );
-  const item = db.prepare('SELECT * FROM repair_bookings WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json({ item });
 });
 
-router.put('/repairs/:id', (req, res) => {
+router.put('/repairs/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM repair_bookings WHERE id = ?').get(id);
+  const existing = await db.prepare('SELECT * FROM repair_bookings WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Repair ticket not found.' });
 
   const b = req.body || {};
-  db.prepare(`
+  await db.prepare(`
     UPDATE repair_bookings
     SET customer_name = ?, phone = ?, device_brand = ?, device_model = ?, issue_type = ?,
-        issue_description = ?, estimated_cost = ?, status = ?, admin_notes = ?, updated_at = datetime('now')
+        issue_description = ?, estimated_cost = ?, status = ?, admin_notes = ?, updated_at = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
     WHERE id = ?
   `).run(
     (b.customer_name ?? existing.customer_name).trim(),
@@ -245,40 +222,41 @@ router.put('/repairs/:id', (req, res) => {
     (b.admin_notes ?? existing.admin_notes).trim(),
     id
   );
-  const item = db.prepare('SELECT * FROM repair_bookings WHERE id = ?').get(id);
+  const item = await db.prepare('SELECT * FROM repair_bookings WHERE id = ?').get(id);
   res.json({ item });
 });
 
-router.delete('/repairs/:id', (req, res) => {
-  db.prepare('DELETE FROM repair_bookings WHERE id = ?').run(Number(req.params.id));
+router.delete('/repairs/:id', async (req, res) => {
+  await db.prepare('DELETE FROM repair_bookings WHERE id = ?').run(Number(req.params.id));
   res.json({ ok: true });
 });
 
 // --- CSC REQUESTS CRUD ---
-router.get('/csc-requests', (req, res) => {
-  const items = db.prepare('SELECT * FROM csc_requests ORDER BY id DESC').all();
+router.get('/csc-requests', async (req, res) => {
+  const items = await db.prepare('SELECT * FROM csc_requests ORDER BY id DESC').all();
   res.json({ items });
 });
 
-router.post('/csc-requests', (req, res) => {
+router.post('/csc-requests', async (req, res) => {
   const { customer_name, phone, service_category, service_name, documents_note, fee, status, admin_notes } = req.body || {};
   if (!customer_name?.trim() || !phone?.trim() || !service_name?.trim()) {
     return res.status(400).json({ error: 'Customer name, phone, and service name are required.' });
   }
-  const cnt = db.prepare('SELECT COUNT(*) AS c FROM csc_requests').get().c;
+  const cnt = (await db.prepare('SELECT COUNT(*)::int AS c FROM csc_requests').get()).c;
   let num = 201 + cnt;
   let reference_code = `SRM-C${num}`;
-  while (db.prepare('SELECT 1 FROM csc_requests WHERE reference_code = ?').get(reference_code)) {
+  while (await db.prepare('SELECT 1 FROM csc_requests WHERE reference_code = ?').get(reference_code)) {
     num += 1;
     reference_code = `SRM-C${num}`;
   }
 
-  const result = db
+  const item = await db
     .prepare(`
       INSERT INTO csc_requests (reference_code, customer_name, phone, service_category, service_name, documents_note, fee, status, admin_notes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *
     `)
-    .run(
+    .get(
       reference_code,
       customer_name.trim(),
       phone.trim(),
@@ -289,20 +267,19 @@ router.post('/csc-requests', (req, res) => {
       status || 'Received',
       (admin_notes || '').trim()
     );
-  const item = db.prepare('SELECT * FROM csc_requests WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json({ item });
 });
 
-router.put('/csc-requests/:id', (req, res) => {
+router.put('/csc-requests/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM csc_requests WHERE id = ?').get(id);
+  const existing = await db.prepare('SELECT * FROM csc_requests WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'CSC request not found.' });
 
   const b = req.body || {};
-  db.prepare(`
+  await db.prepare(`
     UPDATE csc_requests
     SET customer_name = ?, phone = ?, service_category = ?, service_name = ?, documents_note = ?,
-        fee = ?, status = ?, admin_notes = ?, updated_at = datetime('now')
+        fee = ?, status = ?, admin_notes = ?, updated_at = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
     WHERE id = ?
   `).run(
     (b.customer_name ?? existing.customer_name).trim(),
@@ -317,57 +294,58 @@ router.put('/csc-requests/:id', (req, res) => {
     (b.admin_notes ?? existing.admin_notes).trim(),
     id
   );
-  const item = db.prepare('SELECT * FROM csc_requests WHERE id = ?').get(id);
+  const item = await db.prepare('SELECT * FROM csc_requests WHERE id = ?').get(id);
   res.json({ item });
 });
 
-router.delete('/csc-requests/:id', (req, res) => {
-  db.prepare('DELETE FROM csc_requests WHERE id = ?').run(Number(req.params.id));
+router.delete('/csc-requests/:id', async (req, res) => {
+  await db.prepare('DELETE FROM csc_requests WHERE id = ?').run(Number(req.params.id));
   res.json({ ok: true });
 });
 
 // --- INQUIRIES CRUD ---
-router.get('/inquiries', (req, res) => {
-  const items = db.prepare('SELECT * FROM inquiries ORDER BY id DESC').all();
+router.get('/inquiries', async (req, res) => {
+  const items = await db.prepare('SELECT * FROM inquiries ORDER BY id DESC').all();
   res.json({ items });
 });
 
-router.put('/inquiries/:id', (req, res) => {
+router.put('/inquiries/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id);
+  const existing = await db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Inquiry not found.' });
   const b = req.body || {};
-  db.prepare('UPDATE inquiries SET status = ?, admin_notes = ? WHERE id = ?').run(
+  await db.prepare('UPDATE inquiries SET status = ?, admin_notes = ? WHERE id = ?').run(
     b.status ?? existing.status,
     (b.admin_notes ?? existing.admin_notes).trim(),
     id
   );
-  const item = db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id);
+  const item = await db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id);
   res.json({ item });
 });
 
-router.delete('/inquiries/:id', (req, res) => {
-  db.prepare('DELETE FROM inquiries WHERE id = ?').run(Number(req.params.id));
+router.delete('/inquiries/:id', async (req, res) => {
+  await db.prepare('DELETE FROM inquiries WHERE id = ?').run(Number(req.params.id));
   res.json({ ok: true });
 });
 
 // --- SERVICES CRUD ---
-router.get('/services', (req, res) => {
-  const items = db.prepare('SELECT * FROM services ORDER BY sort_order ASC, id ASC').all();
+router.get('/services', async (req, res) => {
+  const items = await db.prepare('SELECT * FROM services ORDER BY sort_order ASC, id ASC').all();
   res.json({ items });
 });
 
-router.post('/services', (req, res) => {
+router.post('/services', async (req, res) => {
   const { pillar, category, title, description, price_label, turnaround, is_active, sort_order } = req.body || {};
   if (!pillar?.trim() || !category?.trim() || !title?.trim()) {
     return res.status(400).json({ error: 'Pillar, category, and title are required.' });
   }
-  const result = db
+  const item = await db
     .prepare(`
       INSERT INTO services (pillar, category, title, description, price_label, turnaround, is_active, sort_order)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING *
     `)
-    .run(
+    .get(
       pillar.trim(),
       category.trim(),
       title.trim(),
@@ -377,17 +355,16 @@ router.post('/services', (req, res) => {
       is_active === false ? 0 : 1,
       Number(sort_order) || 50
     );
-  const item = db.prepare('SELECT * FROM services WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json({ item });
 });
 
-router.put('/services/:id', (req, res) => {
+router.put('/services/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM services WHERE id = ?').get(id);
+  const existing = await db.prepare('SELECT * FROM services WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Service not found.' });
 
   const b = req.body || {};
-  db.prepare(`
+  await db.prepare(`
     UPDATE services
     SET pillar = ?, category = ?, title = ?, description = ?, price_label = ?, turnaround = ?, is_active = ?, sort_order = ?
     WHERE id = ?
@@ -402,32 +379,32 @@ router.put('/services/:id', (req, res) => {
     b.sort_order !== undefined ? Number(b.sort_order) : existing.sort_order,
     id
   );
-  const item = db.prepare('SELECT * FROM services WHERE id = ?').get(id);
+  const item = await db.prepare('SELECT * FROM services WHERE id = ?').get(id);
   res.json({ item });
 });
 
-router.delete('/services/:id', (req, res) => {
-  db.prepare('DELETE FROM services WHERE id = ?').run(Number(req.params.id));
+router.delete('/services/:id', async (req, res) => {
+  await db.prepare('DELETE FROM services WHERE id = ?').run(Number(req.params.id));
   res.json({ ok: true });
 });
 
 // --- STORE SETTINGS ---
-router.get('/settings', (req, res) => {
-  const rows = db.prepare('SELECT key, value FROM store_settings').all();
+router.get('/settings', async (req, res) => {
+  const rows = await db.prepare('SELECT key, value FROM store_settings').all();
   res.json({ settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
 });
 
-router.put('/settings', (req, res) => {
+router.put('/settings', async (req, res) => {
   const updates = req.body || {};
   const stmt = db.prepare(
     'INSERT INTO store_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   );
   for (const [key, value] of Object.entries(updates)) {
     if (typeof value === 'string') {
-      stmt.run(key, value);
+      await stmt.run(key, value);
     }
   }
-  const rows = db.prepare('SELECT key, value FROM store_settings').all();
+  const rows = await db.prepare('SELECT key, value FROM store_settings').all();
   res.json({ settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
 });
 

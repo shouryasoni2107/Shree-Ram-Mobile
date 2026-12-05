@@ -1,87 +1,74 @@
-import crypto from 'node:crypto';
-import { db } from './db.js';
+import { verifyRequestOrigin } from '@netlify/identity';
 
-const TOKEN_SECRET = process.env.ADMIN_SECRET || 'shree-ram-mobile-shop-palamu-secret-2026';
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const identityEndpoint = 'https://shreerammobileshop.netlify.app/.netlify/identity';
+const identityRequest = (path, options) => fetch(`${identityEndpoint}/${path}`, {
+  ...options,
+  redirect: 'error',
+  signal: AbortSignal.timeout(5000),
+});
 
-export function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${hash}`;
-}
-
-export function verifyPassword(password, storedHash) {
-  const [salt, originalHash] = storedHash.split(':');
-  if (!salt || !originalHash) return false;
-  const hashBuffer = crypto.scryptSync(password, salt, 64);
-  const originalBuffer = Buffer.from(originalHash, 'hex');
-  if (hashBuffer.length !== originalBuffer.length) return false;
-  return crypto.timingSafeEqual(hashBuffer, originalBuffer);
-}
-
-export function createAuthToken(user) {
-  const payload = {
-    id: user.id,
-    username: user.username,
-    display_name: user.display_name,
-    exp: Date.now() + SESSION_TTL_MS,
-  };
-  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${sig}`;
-}
-
-export function verifyAuthToken(token) {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encoded, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return null;
-  }
+export function isAdminRequestOrigin(req) {
+  const origin = req.get('Origin');
+  if (!origin) return false;
   try {
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-    if (!payload.exp || Date.now() > payload.exp) return null;
-    const user = db
-      .prepare('SELECT id, username, display_name FROM admin_users WHERE id = ?')
-      .get(payload.id);
-    return user || null;
+    verifyRequestOrigin(new Request(`https://${req.get('Host')}${req.originalUrl}`, { method: req.method, headers: { origin } }));
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
-export function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const cookieToken = parseCookies(req.headers.cookie || '').srm_admin_token;
-  const token = bearerToken || cookieToken;
-  const user = verifyAuthToken(token);
-  if (!user) {
-    return res.status(401).json({ error: 'Unauthorized. Please log in as admin.' });
-  }
-  req.adminUser = user;
-  next();
+async function fetchIdentityUser(token) {
+  const response = await identityRequest('user', { headers: { Authorization: `Bearer ${token}` } });
+  if (response.status === 401 || response.status === 403) return null;
+  if (!response.ok) throw new Error('Identity unavailable.');
+  return response.json();
 }
 
-export function parseCookies(cookieHeader) {
-  const cookies = {};
-  if (!cookieHeader) return cookies;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    cookies[key] = decodeURIComponent(val);
+function isConfirmedAdmin(user) {
+  return Boolean(user?.confirmed_at && Array.isArray(user.app_metadata?.roles) && user.app_metadata.roles.includes('admin'));
+}
+
+export async function signInWithUsername(account, password, res) {
+  const response = await identityRequest('token', {
+    method: 'POST',
+    body: new URLSearchParams({ grant_type: 'password', username: account.email, password }),
+  });
+  if ([400, 401, 403].includes(response.status)) return false;
+  if (response.status === 429) return res.status(429).json({ error: 'Too many sign-in attempts. Try again later.' });
+  if (!response.ok) throw new Error('Identity unavailable.');
+
+  const { access_token: accessToken, refresh_token: refreshToken } = await response.json();
+  if (!accessToken || !refreshToken) throw new Error('Identity session unavailable.');
+  const user = await fetchIdentityUser(accessToken);
+  if (!isConfirmedAdmin(user) || user.id !== account.identity_id) return false;
+
+  const options = { secure: true, sameSite: 'lax', path: '/' };
+  res.cookie('nf_jwt', accessToken, options);
+  res.cookie('nf_refresh', refreshToken, options);
+  return res.json({ ok: true });
+}
+
+export async function requireAdmin(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  const token = req.headers.cookie?.match(/(?:^|;\s*)nf_jwt=([\w.-]+)/)?.[1];
+  if (!token) return res.status(401).json({ error: 'Sign in to continue.' });
+
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !isAdminRequestOrigin(req)) {
+    return res.status(403).json({ error: 'This request did not come from the admin panel.' });
   }
-  return cookies;
+
+  try {
+    const user = await fetchIdentityUser(token);
+    if (!user) {
+      return res.status(401).json({ error: 'Your session expired. Sign in again.' });
+    }
+    if (!isConfirmedAdmin(user)) {
+      return res.status(403).json({ error: 'This account does not have admin access.' });
+    }
+    req.adminUser = { id: user.id, email: user.email, display_name: user.user_metadata?.full_name || user.email };
+    return next();
+  } catch {
+    return res.status(503).json({ error: 'Sign-in is temporarily unavailable. Try again shortly.' });
+  }
 }
