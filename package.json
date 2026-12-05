@@ -1,0 +1,24 @@
+{
+  "name": "shree-ram-mobile-shop",
+  "version": "1.0.0",
+  "description": "Shree Ram Mobile Shop - Mobile Store, Chip-Level Repairing Lab, Grahak Seva Kendra & Banking/Airtel MNP Center",
+  "type": "module",
+  "scripts": {
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "vite",
+    "build": "vite build",
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.6",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.6",
+    "vite": "^6.3.5"
+  }
+}
