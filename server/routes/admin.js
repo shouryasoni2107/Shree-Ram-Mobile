@@ -1,13 +1,63 @@
 import { Router } from 'express';
 import { db } from '../db.js';
-import { requireAdmin } from '../auth.js';
+import { isAdminRequestOrigin, requireAdmin, signInWithUsername } from '../auth.js';
 
 const router = Router();
+const usernameFormat = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+const normalizeUsername = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
+
+router.post('/login/username', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!isAdminRequestOrigin(req)) {
+    return res.status(403).json({ error: 'This request did not come from the admin panel.' });
+  }
+  const username = normalizeUsername(req.body?.username);
+  const password = req.body?.password;
+  if (!usernameFormat.test(username) || typeof password !== 'string' || !password || password.length > 4096) {
+    return res.status(401).json({ error: 'Incorrect username or password.' });
+  }
+
+  const account = await db.prepare('SELECT identity_id, email FROM admin_usernames WHERE username = ?').get(username);
+  try {
+    if (account) {
+      const result = await signInWithUsername(account, password, res);
+      if (result) return result;
+    }
+    return res.status(401).json({ error: 'Incorrect username or password.' });
+  } catch {
+    return res.status(503).json({ error: 'Sign-in is temporarily unavailable. Try again shortly.' });
+  }
+});
 
 router.use(requireAdmin);
 
 router.get('/me', async (req, res) => {
-  res.json({ user: req.adminUser });
+  const { id, email } = req.adminUser;
+  const account = await db.prepare('SELECT username, email FROM admin_usernames WHERE identity_id = ?').get(id);
+  if (account && account.email !== email) {
+    await db.prepare('UPDATE admin_usernames SET email = ? WHERE identity_id = ?').run(email, id);
+  }
+  res.json({ user: { ...req.adminUser, username: account?.username ?? '' } });
+});
+
+router.put('/username', async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  if (!usernameFormat.test(username)) {
+    return res.status(400).json({ error: 'Use 3–32 letters, numbers, dots, underscores, or hyphens. Start with a letter or number.' });
+  }
+  const { id, email } = req.adminUser;
+  try {
+    await db.prepare(`
+      INSERT INTO admin_usernames (identity_id, email, username) VALUES (?, ?, ?)
+      ON CONFLICT (identity_id) DO UPDATE SET email = excluded.email, username = excluded.username
+    `).run(id, email, username);
+  } catch (error) {
+    if ((error.cause?.code ?? error.code) === '23505') {
+      return res.status(409).json({ error: 'That username is already taken.' });
+    }
+    throw error;
+  }
+  res.json({ username });
 });
 
 router.get('/dashboard', async (req, res) => {

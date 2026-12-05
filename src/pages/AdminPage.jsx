@@ -21,7 +21,7 @@ import {
   Eye,
   EyeOff,
 } from 'lucide-react';
-import { acceptInvite, getUser, handleAuthCallback, login, logout, requestPasswordRecovery, updateUser } from '@netlify/identity';
+import { acceptInvite, getUser, handleAuthCallback, hydrateSession, login, logout, requestPasswordRecovery, updateUser } from '@netlify/identity';
 import { api } from '../lib/api';
 
 const REPAIR_STATUSES = ['Pending', 'Diagnosing', 'Repairing', 'Ready', 'Delivered', 'Cancelled'];
@@ -32,7 +32,7 @@ let initialAuthCallback;
 export default function AdminPage({ onSettingsChanged }) {
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [passwordSetup, setPasswordSetup] = useState(null);
@@ -40,6 +40,9 @@ export default function AdminPage({ onSettingsChanged }) {
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [usernameDraft, setUsernameDraft] = useState(null);
+  const [usernameStatus, setUsernameStatus] = useState(null);
+  const [savingUsername, setSavingUsername] = useState(false);
 
   const [tab, setTab] = useState('dashboard');
   const [dashboard, setDashboard] = useState(null);
@@ -142,7 +145,14 @@ export default function AdminPage({ onSettingsChanged }) {
         await logout();
         return;
       }
-      await login(email.trim(), password);
+      const loginName = identifier.trim();
+      if (loginName.includes('@')) {
+        await login(loginName, password);
+      } else {
+        if (await getUser()) await logout();
+        await api.adminLoginWithUsername(loginName, password);
+        if (!(await hydrateSession())) throw new Error('Could not start your session. Try signing in again.');
+      }
       const response = await api.adminMe();
       setUser(response.user);
       await loadAllAdminData();
@@ -157,13 +167,14 @@ export default function AdminPage({ onSettingsChanged }) {
   const handleRecovery = async () => {
     setAuthError('');
     setAuthNotice('');
-    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    const email = identifier.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setAuthError('Enter your admin email address first.');
       return;
     }
     setLoggingIn(true);
     try {
-      await requestPasswordRecovery(email.trim());
+      await requestPasswordRecovery(email);
       setAuthNotice('If that account exists, check your inbox for a password reset link.');
     } catch (error) {
       setAuthError(error.message);
@@ -176,6 +187,8 @@ export default function AdminPage({ onSettingsChanged }) {
     try {
       await logout();
       setUser(null);
+      setUsernameDraft(null);
+      setUsernameStatus(null);
     } catch (error) {
       showToast(error.message);
     }
@@ -210,15 +223,16 @@ export default function AdminPage({ onSettingsChanged }) {
             )}
             {authNotice && <p role="status" className="text-sm text-emerald-700">{authNotice}</p>}
             {!passwordSetup && <div>
-              <label htmlFor="admin-email" className="block text-xs font-semibold text-slate-700 mb-1">Admin Email</label>
+              <label htmlFor="admin-identifier" className="block text-xs font-semibold text-slate-700 mb-1">Email or Username</label>
               <input
-                id="admin-email"
+                id="admin-identifier"
                 required
-                type="email"
                 autoComplete="username"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Enter invited email address"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={identifier}
+                onChange={(event) => setIdentifier(event.target.value)}
+                placeholder="Enter your email or username"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
               />
             </div>}
@@ -415,6 +429,22 @@ export default function AdminPage({ onSettingsChanged }) {
       showToast(err.message);
     } finally {
       setUpdatingPwd(false);
+    }
+  };
+
+  const saveUsername = async (event) => {
+    event.preventDefault();
+    setUsernameStatus(null);
+    setSavingUsername(true);
+    try {
+      const { username } = await api.adminSetUsername(usernameDraft ?? user.username);
+      setUser((current) => current && { ...current, username });
+      setUsernameDraft(null);
+      setUsernameStatus({ text: 'Username saved. You can sign in with it and your current password.' });
+    } catch (error) {
+      setUsernameStatus({ error: true, text: error.message });
+    } finally {
+      setSavingUsername(false);
     }
   };
 
@@ -1039,77 +1069,107 @@ export default function AdminPage({ onSettingsChanged }) {
             </button>
           </form>
 
-          <form onSubmit={changePassword} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 h-fit">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <KeyRound className="w-5 h-5 text-orange-600" />
-                <h2 className="font-bold text-lg text-slate-900">Change Admin Password</h2>
+          <div className="space-y-5">
+            <form onSubmit={saveUsername} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div>
+                <h2 className="font-bold text-lg text-slate-900">Admin Username</h2>
+                <p className="text-xs text-slate-500 mt-1">Add a username to sign in with your existing password. Email sign-in and password resets still work.</p>
+              </div>
+              <div>
+                <label htmlFor="admin-new-username" className="block text-xs font-semibold text-slate-700 mb-1">Username</label>
+                <input
+                  id="admin-new-username"
+                  aria-describedby="admin-username-help"
+                  required
+                  minLength={3}
+                  maxLength={32}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={usernameDraft ?? user.username}
+                  onChange={(event) => { setUsernameDraft(event.target.value); setUsernameStatus(null); }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+                <p id="admin-username-help" className="mt-1 text-xs text-slate-500">Use 3–32 letters, numbers, dots, underscores, or hyphens. Start with a letter or number.</p>
+              </div>
+              {usernameStatus && <p role={usernameStatus.error ? 'alert' : 'status'} className={`text-xs font-semibold ${usernameStatus.error ? 'text-red-700' : 'text-emerald-700'}`}>{usernameStatus.text}</p>}
+              <button type="submit" disabled={savingUsername} className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white text-sm font-bold cursor-pointer disabled:opacity-60">
+                <Save className="w-4 h-4" />
+                {savingUsername ? 'Saving Username...' : 'Save Username'}
+              </button>
+            </form>
+
+            <form onSubmit={changePassword} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 h-fit">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-orange-600" />
+                  <h2 className="font-bold text-lg text-slate-900">Change Admin Password</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowChangePwd((v) => !v)}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {showChangePwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {showChangePwd ? 'Hide' : 'Show'}
+                </button>
+              </div>
+
+              {pwdStatus && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-medium ${
+                    pwdStatus.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-700'
+                  }`}
+                >
+                  {pwdStatus.text}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Current Password</label>
+                <input
+                  type={showChangePwd ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={pwdForm.currentPassword}
+                  onChange={(e) => setPwdForm({ ...pwdForm, currentPassword: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (min 6 chars)</label>
+                <input
+                  type={showChangePwd ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={pwdForm.newPassword}
+                  onChange={(e) => setPwdForm({ ...pwdForm, newPassword: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
+                <input
+                  type={showChangePwd ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={pwdForm.confirmPassword}
+                  onChange={(e) => setPwdForm({ ...pwdForm, confirmPassword: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
               </div>
               <button
-                type="button"
-                onClick={() => setShowChangePwd((v) => !v)}
-                className="text-xs font-semibold text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                type="submit"
+                disabled={updatingPwd}
+                className="w-full py-2.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white text-sm font-bold cursor-pointer disabled:opacity-60"
               >
-                {showChangePwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {showChangePwd ? 'Hide' : 'Show'}
+                {updatingPwd ? 'Updating Password...' : 'Update Password'}
               </button>
-            </div>
-
-            {pwdStatus && (
-              <div
-                className={`p-3 rounded-xl border text-xs font-medium ${
-                  pwdStatus.type === 'success'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-red-50 border-red-200 text-red-700'
-                }`}
-              >
-                {pwdStatus.text}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Current Password</label>
-              <input
-                type={showChangePwd ? 'text' : 'password'}
-                autoComplete="current-password"
-                required
-                value={pwdForm.currentPassword}
-                onChange={(e) => setPwdForm({ ...pwdForm, currentPassword: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (min 6 chars)</label>
-              <input
-                type={showChangePwd ? 'text' : 'password'}
-                autoComplete="new-password"
-                required
-                minLength={6}
-                value={pwdForm.newPassword}
-                onChange={(e) => setPwdForm({ ...pwdForm, newPassword: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
-              <input
-                type={showChangePwd ? 'text' : 'password'}
-                autoComplete="new-password"
-                required
-                minLength={6}
-                value={pwdForm.confirmPassword}
-                onChange={(e) => setPwdForm({ ...pwdForm, confirmPassword: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={updatingPwd}
-              className="w-full py-2.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white text-sm font-bold cursor-pointer disabled:opacity-60"
-            >
-              {updatingPwd ? 'Updating Password...' : 'Update Password'}
-            </button>
-          </form>
+            </form>
+          </div>
         </div>
       )}
 

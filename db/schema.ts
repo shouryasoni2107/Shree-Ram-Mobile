@@ -1,6 +1,12 @@
 import { sql } from 'drizzle-orm';
 import { integer, pgTable, serial, text } from 'drizzle-orm/pg-core';
 
+export const adminUsernames = pgTable('admin_usernames', {
+  identity_id: text().primaryKey(),
+  email: text().notNull(),
+  username: text().notNull().unique(),
+});
+
 export const products = pgTable('products', {
   id: serial().primaryKey(),
   name: text().notNull(),

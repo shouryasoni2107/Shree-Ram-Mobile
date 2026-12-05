@@ -44,7 +44,11 @@ export const api = {
   trackStatus: (q) => request(`/api/public/track?q=${encodeURIComponent(q)}`),
 
   // Admin Auth
+  adminLoginWithUsername: (username, password) =>
+    request('/api/admin/login/username', { method: 'POST', body: JSON.stringify({ username, password }) }),
   adminMe: () => request('/api/admin/me'),
+  adminSetUsername: (username) =>
+    request('/api/admin/username', { method: 'PUT', body: JSON.stringify({ username }) }),
   adminDashboard: () => request('/api/admin/dashboard'),
 
   // Admin Products

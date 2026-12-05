@@ -22,3 +22,5 @@ npm run dev
 Run locally with Node.js 24 and the Netlify CLI. Test hosted Identity sign-in on a deployed site, not on the local development server.
 
 To provision the first administrator, invite the account from the site's Identity section in Netlify. After the recipient accepts the invitation and sets a password, assign the `admin` role to that Identity account. The previous local SQLite password does not transfer.
+
+After signing in by email, open **Settings → Admin Username** to choose an optional username. Sign in with either the username or the email and the same password. Password recovery still uses the email address.
