@@ -65,7 +65,22 @@ router.post('/change-password', (req, res) => {
     hashPassword(String(newPassword)),
     user.id
   );
-  res.json({ message: 'Admin password updated successfully.' });
+  const token = createAuthToken(user);
+  res.cookie('srm_admin_token', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+    path: '/',
+  });
+  res.json({
+    message: 'Admin password updated successfully.',
+    token,
+    user: {
+      id: user.id,
+      username: user.username,
+      display_name: user.display_name,
+    },
+  });
 });
 
 router.get('/dashboard', (req, res) => {

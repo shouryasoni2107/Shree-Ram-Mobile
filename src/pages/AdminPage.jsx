@@ -18,6 +18,8 @@ import {
   Save,
   X,
   MessageCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { api, setAdminToken } from '../lib/api';
 
@@ -28,8 +30,9 @@ const INQUIRY_STATUSES = ['New', 'Contacted', 'Closed'];
 export default function AdminPage({ onSettingsChanged }) {
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showLoginPwd, setShowLoginPwd] = useState(false);
   const [authError, setAuthError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
@@ -50,7 +53,10 @@ export default function AdminPage({ onSettingsChanged }) {
   const [editingRepair, setEditingRepair] = useState(null);
   const [editingCsc, setEditingCsc] = useState(null);
   const [editingService, setEditingService] = useState(null);
-  const [pwdForm, setPwdForm] = useState({ currentPassword: '', newPassword: '' });
+  const [pwdForm, setPwdForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [pwdStatus, setPwdStatus] = useState(null);
+  const [showChangePwd, setShowChangePwd] = useState(false);
+  const [updatingPwd, setUpdatingPwd] = useState(false);
 
   const showToast = (msg) => {
     setToast(msg);
@@ -148,21 +154,34 @@ export default function AdminPage({ onSettingsChanged }) {
               <label className="block text-xs font-semibold text-slate-700 mb-1">Username</label>
               <input
                 required
+                autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
+                placeholder="Enter admin username"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
               />
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Password</label>
-              <input
-                required
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter admin password"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
-              />
+              <div className="relative">
+                <input
+                  required
+                  type={showLoginPwd ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter admin password"
+                  className="w-full pl-3.5 pr-10 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowLoginPwd((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  aria-label={showLoginPwd ? 'Hide password' : 'Show password'}
+                >
+                  {showLoginPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
             <button
               type="submit"
@@ -171,17 +190,6 @@ export default function AdminPage({ onSettingsChanged }) {
             >
               {loggingIn ? 'Signing In...' : 'Sign In to Admin Panel'}
             </button>
-
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
-              <p className="font-bold">Default Owner Login Credentials:</p>
-              <p>
-                Username: <code className="font-mono font-bold">admin</code> &nbsp;|&nbsp; Password:{' '}
-                <code className="font-mono font-bold">ShreeRam@2026</code>
-              </p>
-              <p className="text-[11px] text-amber-700">
-                You can change this password anytime in the Settings tab.
-              </p>
-            </div>
           </form>
         </div>
       </div>
@@ -295,20 +303,47 @@ export default function AdminPage({ onSettingsChanged }) {
 
   const saveStoreSettings = async (e) => {
     e.preventDefault();
-    const res = await api.adminUpdateSettings(storeSettings);
-    setStoreSettings(res.settings);
-    onSettingsChanged?.();
-    showToast('Store settings saved & live on website!');
+    try {
+      const res = await api.adminUpdateSettings(storeSettings);
+      setStoreSettings(res.settings);
+      onSettingsChanged?.();
+      showToast('Store settings saved & live on website!');
+    } catch (err) {
+      showToast(err.message);
+    }
   };
 
   const changePassword = async (e) => {
     e.preventDefault();
+    setPwdStatus(null);
+    if (pwdForm.newPassword.length < 6) {
+      setPwdStatus({ type: 'error', text: 'New password must be at least 6 characters.' });
+      return;
+    }
+    if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+      setPwdStatus({ type: 'error', text: 'New password and confirm password do not match.' });
+      return;
+    }
+    setUpdatingPwd(true);
     try {
-      const res = await api.adminChangePassword(pwdForm);
-      setPwdForm({ currentPassword: '', newPassword: '' });
-      showToast(res.message);
+      const res = await api.adminChangePassword({
+        currentPassword: pwdForm.currentPassword,
+        newPassword: pwdForm.newPassword,
+      });
+      if (res.token) {
+        setAdminToken(res.token);
+      }
+      if (res.user) {
+        setUser(res.user);
+      }
+      setPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      setPwdStatus({ type: 'success', text: res.message || 'Password updated successfully!' });
+      showToast(res.message || 'Password updated successfully!');
     } catch (err) {
+      setPwdStatus({ type: 'error', text: err.message });
       showToast(err.message);
+    } finally {
+      setUpdatingPwd(false);
     }
   };
 
@@ -934,14 +969,38 @@ export default function AdminPage({ onSettingsChanged }) {
           </form>
 
           <form onSubmit={changePassword} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 h-fit">
-            <div className="flex items-center gap-2">
-              <KeyRound className="w-5 h-5 text-orange-600" />
-              <h2 className="font-bold text-lg text-slate-900">Change Admin Password</h2>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-orange-600" />
+                <h2 className="font-bold text-lg text-slate-900">Change Admin Password</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowChangePwd((v) => !v)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+              >
+                {showChangePwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showChangePwd ? 'Hide' : 'Show'}
+              </button>
             </div>
+
+            {pwdStatus && (
+              <div
+                className={`p-3 rounded-xl border text-xs font-medium ${
+                  pwdStatus.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                {pwdStatus.text}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Current Password</label>
               <input
-                type="password"
+                type={showChangePwd ? 'text' : 'password'}
+                autoComplete="off"
                 required
                 value={pwdForm.currentPassword}
                 onChange={(e) => setPwdForm({ ...pwdForm, currentPassword: e.target.value })}
@@ -951,7 +1010,8 @@ export default function AdminPage({ onSettingsChanged }) {
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (min 6 chars)</label>
               <input
-                type="password"
+                type={showChangePwd ? 'text' : 'password'}
+                autoComplete="new-password"
                 required
                 minLength={6}
                 value={pwdForm.newPassword}
@@ -959,11 +1019,24 @@ export default function AdminPage({ onSettingsChanged }) {
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
+              <input
+                type={showChangePwd ? 'text' : 'password'}
+                autoComplete="new-password"
+                required
+                minLength={6}
+                value={pwdForm.confirmPassword}
+                onChange={(e) => setPwdForm({ ...pwdForm, confirmPassword: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white text-sm font-bold cursor-pointer"
+              disabled={updatingPwd}
+              className="w-full py-2.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white text-sm font-bold cursor-pointer disabled:opacity-60"
             >
-              Update Password
+              {updatingPwd ? 'Updating Password...' : 'Update Password'}
             </button>
           </form>
         </div>
